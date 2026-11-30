@@ -552,7 +552,7 @@ int emu_callback_key ( int pos, SDL_Scancode key, int pressed, int handled )
 // Valid output: 1/2 (joy port), other values means no port selection or invalid
 static XEMU_INLINE int get_paddle_selection_from_cia ( void )
 {
-	return ((cia1.PRA | (~cia1.DDRA)) >> 2) & 3;
+	return ((cia1.PRA | (~cia1.DDRA)) >> 6) & 3;
 }
 
 
