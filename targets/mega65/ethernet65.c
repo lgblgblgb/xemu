@@ -1,6 +1,6 @@
 /* A work-in-progess MEGA65 (Commodore 65 clone origins) emulator
    Part of the Xemu project, please visit: https://github.com/lgblgblgb/xemu
-   Copyright (C)2018,2025 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
+   Copyright (C)2018,2025-2026 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -45,15 +45,9 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 */
 
 
-#ifdef	ETH65_NO_DEBUG
-#	warning	"Do not set ETH65_NO_DEBUG manually."
-#else
-#	if	defined(DISABLE_DEBUG) || !defined(HAVE_ETHERTAP)
-#		define	ETH65_NO_DEBUG
-#	endif
-#endif
+// #define	ETH65_DO_DEBUG
 
-// RX_BUFFERS **must** be power of two!
+// RX_BUFFERS **must** be a power of 2
 #define RX_BUFFERS		32
 #define PLUS1(n)		(((n) + 1) & ((RX_BUFFERS) - 1))
 
@@ -92,9 +86,6 @@ static struct {
 	Uint8 rx_irq_enabled;			// $80 = enable, $00 = disable
 	Uint8 mac[6];
 } com;
-#ifndef	ETH65_NO_DEBUG
-static bool eth_debug = false;
-#endif
 static const Uint8 default_mac[6] = {0x02,0x47,0x53,0x65,0x65,0x65};	// 00:80:10:... would be nicer, though a bit of cheating, it belongs to Commodore International(TM).
 #ifdef	HAVE_ETHERTAP
 static const Uint8 mac_bcast[6]	  = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};	// also used as IPv4 bcast detection with filters, if only the first 4 bytes are checked
@@ -117,12 +108,8 @@ char *eth65_options_used = NULL;
 #endif
 
 
-#ifndef ETH65_NO_DEBUG
-#define ETHDEBUG(...)	do { \
-				if (XEMU_UNLIKELY(eth_debug)) { \
-					DEBUGPRINT(__VA_ARGS__); \
-				} \
-			} while (0)
+#ifdef	ETH65_DO_DEBUG
+#define ETHDEBUG	DEBUGPRINT
 #else
 #define ETHDEBUG	DEBUG
 #endif
@@ -170,21 +157,21 @@ static void calc_status_changes ( void )
 static bool do_rx_filtering ( const Uint8 *buf, const int size, const Uint8 filters, const Uint8 my_mac[6] )
 {
 	if (size < 14 || size >= 0x800 - 2) {
-		DEBUGPRINT("ETH: thread: skipping frame; invalid frame size (%s%d)" NL, size >= 0x800 - 2 ? ">=" : "", size);
+		ETHDEBUG("ETH: thread: skipping frame; invalid frame size (%s%d)" NL, size >= 0x800 - 2 ? ">=" : "", size);
 		return false;
 	}
 	const unsigned int ethertype = (buf[12] << 8) | buf[13];
 	// FIXME/TODO: as with the ARP/IPV4 filter: do we want to drop a frame just because it's not ethernet-II?
 	// ... or allow it, just we can't apply some filters then?
 	if (ethertype < 1536) {
-		DEBUGPRINT("ETH: thread: skipping frame; not an Ethernet-II frame ($%04X)" NL, ethertype);
+		ETHDEBUG("ETH: thread: skipping frame; not an Ethernet-II frame ($%04X)" NL, ethertype);
 		return false;
 	}
 	return true;
 	// TODO: this would render IPv6 not working
 	// TODO: even if I allow that, I am not sure if MEGA65-core can filter IP bcast/unicast for IPv6 (and not only IPv4)
 	if (ethertype != ETH_II_FRAME_ARP && ethertype != ETH_II_FRAME_IPV4) {
-		DEBUGPRINT("ETH: thread: skipping frame; not ARP or IPv4 Ethernet-II ethertype ($%04X)" NL, ethertype);
+		ETHDEBUG("ETH: thread: skipping frame; not ARP or IPv4 Ethernet-II ethertype ($%04X)" NL, ethertype);
 		return false;
 	}
 	// Do MAC filtering
@@ -193,15 +180,40 @@ static bool do_rx_filtering ( const Uint8 *buf, const int size, const Uint8 filt
 		memcmp(buf, mac_bcast,   6) &&
 		memcmp(buf, my_mac, 6)
 	) {
-		DEBUGPRINT("ETH: thread: MAC filter skipping %02X:%02X:%02X:%02X:%02X:%02X (we are: %02X:%02X:%02X:%02X:%02X:%02X)" NL,
+		ETHDEBUG("ETH: thread: MAC filter skipping %02X:%02X:%02X:%02X:%02X:%02X (we are: %02X:%02X:%02X:%02X:%02X:%02X)" NL,
 			buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
 			my_mac[0], my_mac[1], my_mac[2], my_mac[3], my_mac[4], my_mac[5]
 		);
 		return false;
 	}
-	// Do IPv4 filtering
+	// TODO/FIXME? Do IPv4 filtering
 	// finally, we accept the frame :-)
 	return true;
+}
+
+
+static void store_rx_result ( Uint8 *target, const Uint8 *source, const int size, const Uint8 mac_ours[6] )
+{
+	// +4 is because of the CRC32 which is not part of the read frame from the ethertap device (see below)
+	target[0] = (size + 4) & 0xFF;
+	target[1] = (size + 4) >> 8;
+	if (!memcmp(source, mac_bcast, 6))
+		target[1] |= 32;		// broadcast
+	else if (!memcmp(source, mac_ours, 6))
+		target[1] |= 64;		// unicast-to-me
+	target += 2;			// first two bytes of the eth buffer was size info (and flags)
+	memcpy(target, source, size);	// copy the actual received frame now
+	// TODO/FIXME: make valid ethernet CRC32 ...
+	// Currently it doesn't seem that any MEGA65 software makes use of the CRC32 itself, as on real MEGA65 the core
+	// itself checks the CRC and marks the frame as "CRC failed" anyway.
+	// Currently only fake info here, and "frame_no" incremented on each frame, so I can use the debug dump to judge the state
+	// If it's really a problem, later I should implement here a valid CRC32 calculation (ethertap does not gives that ...)
+	static Uint16 frame_no = 0;
+	target[size + 0] = 0xAA;
+	target[size + 1] = 0x55;
+	target[size + 2] = frame_no & 0xFF;
+	target[size + 3] = frame_no >> 8;
+	frame_no++;
 }
 
 
@@ -253,12 +265,8 @@ static int ethernet_thread ( void *unused )
 			// we have filled rx_temp, we can copy it into the common ring buffer, if we have free buffer ...
 			const int eth_next = PLUS1(com.eth_sel);
 			if (eth_next != com.cpu_sel) {
-				Uint8 *p = com.rx_buffers + (com.eth_sel * 0x800);
-				p[0] = rx_temp_size & 0xFF;
-				p[1] = rx_temp_size >> 8;
-				memcpy(p + 2, rx_temp, rx_temp_size);
-				// move to next buffer
-				com.eth_sel = eth_next;
+				store_rx_result(com.rx_buffers + (com.eth_sel * 0x800), rx_temp, rx_temp_size, mac);
+				com.eth_sel = eth_next;		// move to next buffer
 				rx_overflow_state = false;
 			} else {
 				if (!rx_overflow_state) {
@@ -274,12 +282,12 @@ static int ethernet_thread ( void *unused )
 		ETH_UNLOCK();
 		if (XEMU_UNLIKELY(rx_overflow_warning)) {
 			rx_overflow_warning = false;
-			DEBUGPRINT("ETH: thread: RX buffer overflow, lost frame(s)!" NL);
+			ETHDEBUG("ETH: thread: RX buffer overflow, lost frame(s)!" NL);
 		}
 		if (XEMU_UNLIKELY(reset_done))
-			DEBUGPRINT("ETH: thread: thread-level reset" NL);
+			ETHDEBUG("ETH: thread: thread-level reset" NL);
 		const int select_flags = (rx_temp_size ? 0 : XEMU_TUNTAP_SELECT_R) | (tx_temp_size ? XEMU_TUNTAP_SELECT_W : 0);
-		//DEBUGPRINT("ETH: selflags = %d" NL, select_flags);
+		//ETHDEBUG("ETH: selflags = %d" NL, select_flags);
 		int slept = SDL_GetTicks();
 		const int selres = xemu_tuntap_select(select_flags, select_wait * 1000);
 		slept = SDL_GetTicks() - slept;
@@ -287,26 +295,26 @@ static int ethernet_thread ( void *unused )
 			break;
 		if (selres == 0) {
 			// select() timed out
-			//DEBUGPRINT("ETH: thread: timed out" NL);
+			//ETHDEBUG("ETH: thread: timed out" NL);
 			continue;
 		}
 		if (selres < 0) {
-			DEBUGPRINT("ETH: thread: select error, aborting: %s" NL, xemu_tuntap_error());
+			ETHDEBUG("ETH: thread: select error, aborting: %s" NL, xemu_tuntap_error());
 			break;
 		}
-		//DEBUGPRINT("ETH: selres = %d" NL, selres);
+		//ETHDEBUG("ETH: selres = %d" NL, selres);
 		bool activity = false;
 		if ((selres & XEMU_TUNTAP_SELECT_R) && !rx_temp_size) {
-			const int r = xemu_tuntap_read(rx_temp, 0x800 - 2);
+			const int r = xemu_tuntap_read(rx_temp, 0x800 - 2 - 4);
 			if (r == -1) {
-				DEBUGPRINT("ETH: thread: read error, aborting: %s" NL, xemu_tuntap_error());
+				ETHDEBUG("ETH: thread: read error, aborting: %s" NL, xemu_tuntap_error());
 				break;
 			}
 			if (r == 0) {
-				DEBUGPRINT("ETH: BUGGY!" NL);
+				ETHDEBUG("ETH: BUGGY!" NL);
 			}
 			if (r > 0) {
-				DEBUGPRINT("ETH: thread: activity, read %d bytes" NL, r);
+				ETHDEBUG("ETH: thread: activity, read %d bytes" NL, r);
 				activity = true;
 				if (do_rx_filtering(rx_temp, r, force_filters ? 0xFF : SDL_AtomicGet(&threadsafe_rx_filtering), mac)) {
 					rx_temp_size = r;	// accept it, if filtering says to do so
@@ -317,25 +325,25 @@ static int ethernet_thread ( void *unused )
 		if ((selres & XEMU_TUNTAP_SELECT_W) && tx_temp_size) {
 			const int r = xemu_tuntap_write(tx_temp, tx_temp_size);
 			if (r == -1) {
-				DEBUGPRINT("ETH: thread: write error (wanting to write %d bytes), aboring: %s" NL, tx_temp_size, xemu_tuntap_error());
+				ETHDEBUG("ETH: thread: write error (wanting to write %d bytes), aboring: %s" NL, tx_temp_size, xemu_tuntap_error());
 				break;
 			}
 			if (r == tx_temp_size) {
-				DEBUGPRINT("ETH: thread: cool, transmitted %d bytes of data" NL, r);
+				ETHDEBUG("ETH: thread: cool, transmitted %d bytes of data" NL, r);
 				tx_temp_size = 0;	// TX was OK, let's free our local buffer
 				SDL_AtomicAdd(&stat_tx_counter, 1);
 			} else {
-				DEBUGPRINT("ETH: thread: partial / blocked write?!" NL);
+				ETHDEBUG("ETH: thread: partial / blocked write?!" NL);
 				// FIXME: WTF? can it happen at all?!
 				tx_temp_size = 0;	// pretend to be OK.
 			}
 			activity = true;
 		}
 		if (!activity) {
-			DEBUGPRINT("ETH: should sleep: %d, actual sleep %d" NL, select_wait, slept);
+			ETHDEBUG("ETH: should sleep: %d, actual sleep %d" NL, select_wait, slept);
 			//SDL_Delay(select_wait);
 		} else {
-			//DEBUGPRINT("Not sleeping!" NL);
+			//ETHDEBUG("Not sleeping!" NL);
 		}
 	}
 	DEBUGPRINT("ETH: thread: exiting ..." NL);
@@ -362,17 +370,17 @@ static inline void trigger_rx_buffer_swap ( void )
 	ETH_UNLOCK();
 	if (!switched) {
 		// Messages etc are not nice to be produced within the lock section as that must be minimalized in execution time!
-		DEBUGPRINT("ETH: warning, CPU wants to move over the current ethernet RX buffer! PC=$%04X" NL, cpu65.old_pc);
+		ETHDEBUG("ETH: warning, CPU wants to move over the current ethernet RX buffer! PC=$%04X" NL, cpu65.old_pc);
 	} else {
-		const int size = eth_rx_buf[0] + (eth_rx_buf[1] << 8);
+		const int size = eth_rx_buf[0] + ((eth_rx_buf[1] & 0xF) << 8);
 		if (size > 0x800 - 2)
-			DEBUGPRINT("ETH: warning, invalid size (%d) in the RX buffer!" NL, size);
+			ETHDEBUG("ETH: warning, invalid size (%d) in the RX buffer!" NL, size);
 		else
-			DEBUGPRINT("ETH: cool, we got a new buffer (#%d) in the CPU view, %d+2 bytes of ethernet frame." NL, cpu_next, size);
+			ETHDEBUG("ETH: cool, we got a new buffer (#%d) in the CPU view, %d+2 bytes of ethernet frame." NL, cpu_next, size);
 	}
-#if 1
+#ifdef	ETH65_DO_DEBUG
 	if (switched) {
-		const int size = eth_rx_buf[0] + (eth_rx_buf[1] << 8);
+		const int size = eth_rx_buf[0] + ((eth_rx_buf[1] & 0xF) << 8);
 		for (int i = 0; i < size; i++) {
 			if (!(i & 15))
 				DEBUGPRINT("ETH: RX SWAP BUF DUMP: %04X ", i);
@@ -391,7 +399,7 @@ static inline void trigger_rx_buffer_swap ( void )
 static void trigger_tx_transmit ( int size )
 {
 	if ((size >= 0) && (size < 8 || size > 0x800)) {
-		DEBUGPRINT("ETH: invalid frame size (%d) to TX, refusing" NL, size);
+		ETHDEBUG("ETH: invalid frame size (%d) to TX, refusing" NL, size);
 		size = -1;
 	}
 	ETH_LOCK();
@@ -434,7 +442,7 @@ static void do_reset_begin ( void )
 		error = true;
 	ETH_UNLOCK();
 	if (error)
-		DEBUGPRINT("ETH: warning: reset-begin ignored with prior reset-begin" NL);
+		ETHDEBUG("ETH: warning: reset-begin ignored with prior reset-begin" NL);
 }
 
 
@@ -449,7 +457,7 @@ static void do_reset_end ( void )
 		error = true;
 	ETH_UNLOCK();
 	if (error)
-		DEBUGPRINT("ETH: warning: reset-end ignored without prior reset-begin" NL);
+		ETHDEBUG("ETH: warning: reset-end ignored without prior reset-begin" NL);
 }
 
 
@@ -484,11 +492,11 @@ void eth65_write_reg ( const unsigned int addr, const Uint8 data )
 	switch (addr) {
 		case 0x00:
 			if ((eth_regs[0] & 3) == 3 && (data & 3) != 3) {
-				DEBUGPRINT("ETH: reset-begin established, PC=$%04X" NL, cpu65.old_pc);
+				ETHDEBUG("ETH: reset-begin established, PC=$%04X" NL, cpu65.old_pc);
 				do_reset_begin();
 			}
 			if ((eth_regs[0] & 3) != 3 && (data & 3) == 3) {
-				DEBUGPRINT("ETH: reset-end established, PC=$%04X" NL, cpu65.old_pc);
+				ETHDEBUG("ETH: reset-end established, PC=$%04X" NL, cpu65.old_pc);
 				do_reset_end();
 			}
 			break;
@@ -504,7 +512,7 @@ void eth65_write_reg ( const unsigned int addr, const Uint8 data )
 				ETH_UNLOCK();
 			}
 			if ((data & (0x40|0x80))) {
-				DEBUGPRINT("ETH: warning, IRQ feature is requested!!!!!! PC=$%04X" NL, cpu65.old_pc);
+				ETHDEBUG("ETH: warning, IRQ feature is requested!!!!!! PC=$%04X" NL, cpu65.old_pc);
 			}
 			break;
 		case 0x04:
@@ -513,12 +521,12 @@ void eth65_write_reg ( const unsigned int addr, const Uint8 data )
 			if (data < 2)
 				trigger_tx_transmit(data ? eth_regs[2] + ((eth_regs[3] & 0xF) << 8) : -1);
 			else
-				DEBUGPRINT("ETH: invalid/unknown ethernet controller command: $%02X" NL, data);
+				ETHDEBUG("ETH: invalid/unknown ethernet controller command: $%02X" NL, data);
 			break;
 		case 0x05:
 			if ((eth_regs[5] ^ data) & (RX_FILTER_MAC|RX_FILTER_ACCEPT_BCAST|RX_FILTER_ACCEPT_MCAST)) {
 				SDL_AtomicSet(&threadsafe_rx_filtering, data);
-				DEBUGPRINT("ETH: setting RX filters; mac-filter=%d, bcast-accept=%d, mcast-accept=%d" NL,
+				ETHDEBUG("ETH: setting RX filters; mac-filter=%d, bcast-accept=%d, mcast-accept=%d" NL,
 					!!(data & RX_FILTER_MAC),
 					!!(data & RX_FILTER_ACCEPT_BCAST),
 					!!(data & RX_FILTER_ACCEPT_MCAST)
@@ -537,7 +545,7 @@ void eth65_write_reg ( const unsigned int addr, const Uint8 data )
 			break;
 	}
 	if (addr >= 9 && addr <= 0xE) {
-		DEBUGPRINT("ETH: MAC address modification (byte #%d) from $%02X to $%02X at PC=$%04X" NL, addr - 9, eth_regs[addr], data, cpu65.old_pc);
+		ETHDEBUG("ETH: MAC address modification (byte #%d) from $%02X to $%02X at PC=$%04X" NL, addr - 9, eth_regs[addr], data, cpu65.old_pc);
 		ETH_LOCK();
 		com.mac[addr - 9] = data;
 		ETH_UNLOCK();
@@ -627,10 +635,6 @@ int eth65_init ( const char *options )
 			if (!*device_name) {
 				strncpy(device_name, options, len);
 				device_name[len] = 0;
-#ifndef			ETH65_NO_DEBUG
-			} else if (len ==  5 && !strncmp(options, "debug", len)) {
-				eth_debug = true;
-#endif
 			} else if (len == 13 && !strncmp(options, "alwaysfilters", len)) {
 				force_filters = true;
 			} else if (!strncmp(options, "mac=", 4)) {
