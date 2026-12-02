@@ -556,43 +556,29 @@ static XEMU_INLINE int get_paddle_selection_from_cia ( void )
 }
 
 
-Uint8 get_paddle_potx ( int port )
+Uint8 get_paddle_potx ( const int port )
 {
-	static Uint8 result = 0;
-	if (!port)
-		port = get_paddle_selection_from_cia();
-	if (joystick_emu != port)
+	if (joystick_emu != (port ? port : get_paddle_selection_from_cia()))
 		return 0xFF;
 	if (is_mouse_grab()) {
-		static int mouse_x = 0;
+		static Uint8 mouse_x = 0;
 		mouse_x = (mouse_x + (hid_read_mouse_rel_x(-23, 23) / 3)) & 0x3F;
-		DEBUG("MOUSE: X is %d, result byte is %d" NL, mouse_x, result);
-		result = mouse_x << 1;
-		return result;
-	} else {
-		result = 0;
-		return hid_read_joystick_button_any(2 - 1, 0x00, 0xFF);
+		return mouse_x << 1;
 	}
+	return hid_read_joystick_button_any(2 - 1, 0x00, 0xFF);
 }
 
 
-Uint8 get_paddle_poty ( int port )
+Uint8 get_paddle_poty ( const int port )
 {
-	static Uint8 result = 0;
-	if (!port)
-		port = get_paddle_selection_from_cia();
-	if (joystick_emu != port)
+	if (joystick_emu != (port ? port : get_paddle_selection_from_cia()))
 		return 0xFF;
 	if (is_mouse_grab()) {
-		static int mouse_y = 0;
+		static Uint8 mouse_y = 0;
 		mouse_y = (mouse_y - (hid_read_mouse_rel_y(-23, 23) / 3)) & 0x3F;
-		DEBUG("MOUSE: Y is %d, result byte is %d" NL, mouse_y, result);
-		result = mouse_y << 1;
-		return result;
-	} else {
-		result = 0;
-		return hid_read_joystick_button_any(3 - 1, 0x00, 0xFF);
+		return mouse_y << 1;
 	}
+	return hid_read_joystick_button_any(3 - 1, 0x00, 0xFF);
 }
 
 
