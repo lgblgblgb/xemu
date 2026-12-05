@@ -1,6 +1,6 @@
 /* A work-in-progess MEGA65 (Commodore 65 clone origins) emulator
    Part of the Xemu project, please visit: https://github.com/lgblgblgb/xemu
-   Copyright (C)2016-2025 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
+   Copyright (C)2016-2026 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
    Copyright (C)2020-2022 Hernán Di Pietro <hernan.di.pietro@gmail.com>
 
 This program is free software; you can redistribute it and/or modify
@@ -105,6 +105,7 @@ int vic4_disallow_videostd_change = 0;		// Disallows programs to change video st
 int vic4_registered_screenshot_request = 0;
 unsigned int vic_frame_counter, vic_frame_counter_since_boot;
 int sprite_y_adjust_xemu_bug = 0;		// Unknown reason of sprite-Y bug in Xemu in NTSC. This is a workaround. FIXME: why is it needed?!
+double cia_ticks_per_scanline;
 
 
 // VIC4 Modeline Parameters
@@ -287,6 +288,26 @@ void vic4_close_frame_access ( void )
 	xemu_update_screen();
 	vic_frame_counter++;
 	vic_frame_counter_since_boot++;
+}
+
+
+// This is a hack! Should be only used, if hyppo-free RESET is done, otherwise normally HYPPO+ROM should do these kind of things.
+void vic4_default_rom_register_values ( void )
+{
+	static const Uint8 vals[] = {
+		// 0    1    2    3    4    5    6    7    8    9    A    B    C    D    E    F
+		0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,	// 0X
+		0x00,0x1B,0xFF,0x00,0x00,0x00,0xC9,0x00,0x24,0xE1,0x01,0x00,0x00,0x00,0x00,0x00,	// 1X
+		0x06,0x06,0x01,0x02,0x03,0x01,0x02,0x01,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x53,	// 2X
+		0x64,0xE0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,	// 3X
+		0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x68,0x00,0xF8,0x01,0x50,0x00,0x68,0x00,	// 4X
+		0x00,0x81,0x00,0x00,0x40,0x00,0x15,0x00,0x50,0x00,0x78,0x01,0x50,0xC0,0x50,0x00,	// 5X
+		0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x1F,0x00,0x10,0x00,0x00,0xF8,0x0F,0x00,0x00,	// 6X
+		0xFF,0x00,0x00,0x11,0x00,0x80,0x00,0x00,0x00,0xFF,0x88,0x18,0xD2,0x00,0x00,0x7F		// 7X
+	};
+	for (int i = sizeof(vals) - 1; i >= 0; i--)
+		if (i != 0x2F)
+			vic_write_reg(i, vals[i]);
 }
 
 
@@ -477,6 +498,7 @@ void vic4_open_frame_access ( void )
 			vicii_first_raster = 7;
 			REG_SPRITE_Y_ADJUST = 24;
 			sprite_y_adjust_xemu_bug = 7;
+			cia_ticks_per_scanline = 16568.0 / (double)(PHYSICAL_RASTERS_NTSC);
 		} else {
 			// --- PAL ---
 			new_name = PAL_STD_NAME;
@@ -487,8 +509,11 @@ void vic4_open_frame_access ( void )
 			vicii_first_raster = 0;
 			REG_SPRITE_Y_ADJUST = 0;
 			sprite_y_adjust_xemu_bug = 0;
+			cia_ticks_per_scanline = 19623.0 / (double)(PHYSICAL_RASTERS_PAL);
 		}
-		DEBUGPRINT("VIC4: switching video standard from %s to %s (1MHz line cycle count is %f, frame time is %dusec, max raster is %d, visible area height is %d)" NL, videostd_name, new_name, videostd_1mhz_cycles_per_scanline, videostd_frametime, max_rasters, visible_area_height);
+		DEBUGPRINT("VIC4: switching video standard from %s to %s (1MHz line cycle count is %f, CIA ticks per scanline is %f, frame time is %dusec, max raster is %d, visible area height is %d)" NL,
+			videostd_name, new_name, videostd_1mhz_cycles_per_scanline, cia_ticks_per_scanline, videostd_frametime, max_rasters, visible_area_height
+		);
 		videostd_name = new_name;
 		vic_readjust_sdl_viewport = 1;
 		vicii_first_raster = vic_registers[0x6F] & 0x1F;
@@ -1567,14 +1592,16 @@ static XEMU_INLINE void vic4_render_char_raster ( void )
 						enable_bg_paint = 0;
 					else
 						enable_bg_paint = 1;
-					if (SXA_ATTR_BOLD(color_data) && SXA_ATTR_REVERSE(color_data) && !REG_VICIII_ATTRIBS)
-						used_palette = altpalette;	// use the alternate palette from now in the scanline
-					else
-						used_palette = palette;		// we do this as well, since there can be "double GOTOX" so we want back to "original" palette ...
-					if (SXA_4BIT_PER_PIXEL(color_data)) 	// this signals for rowmask [the rowmask itself is color_data & 0xFF]
+					if (SXA_4BIT_PER_PIXEL(color_data)) {	// this signals for rowmask [the rowmask itself is color_data & 0xFF]
 						draw_mask = (color_data & (1 << char_row)) ? 0xFF : 0x00;	// draw_mask is $FF (not masked) _or_ $00 (masked) ~ for the current char_row!
-					else
+					} else {
 						draw_mask = 0xFF;
+						// palette switches only allowed when rowmask=0
+						if (SXA_ATTR_BOLD(color_data) && SXA_ATTR_REVERSE(color_data) && !REG_VICIII_ATTRIBS)
+							used_palette = altpalette;	// use the alternate palette from now in the scanline
+						else
+							used_palette = palette;		// we do this as well, since there can be "double GOTOX" so we want back to "original" palette ...
+					}
 					continue;
 				}
 			}

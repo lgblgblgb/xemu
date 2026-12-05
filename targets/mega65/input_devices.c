@@ -1,6 +1,6 @@
 /* A work-in-progess MEGA65 (Commodore-65 clone origins) emulator
    Part of the Xemu project, please visit: https://github.com/lgblgblgb/xemu
-   Copyright (C)2016-2025 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
+   Copyright (C)2016-2026 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -536,15 +536,9 @@ int emu_callback_key ( int pos, SDL_Scancode key, int pressed, int handled )
 		if (pos == RESTORE_KEY_POS)
 			restore_is_held = 0;
 		if (pos == -2 && key == 0) {	// special case pos = -2, key = 0, handled = mouse button (which?) and release event!
-			if (handled == SDL_BUTTON_LEFT) {
-				if (configdb.nomouseemu) {
-					OSD(-1, -1, "Mouse emulation is disabled.\nCannot enter mouse grab mode.");
-				} else {
-					if (set_mouse_grab(SDL_TRUE, 0)) {
-						OSD(-1, -1, "Mouse grab activated. Press\nboth SHIFTs together to cancel.");
-						DEBUGPRINT("UI: mouse grab activated" NL);
-					}
-				}
+			if (handled == SDL_BUTTON_LEFT && set_mouse_grab(SDL_TRUE, 0)) {
+				OSD(-1, -1, "Mouse grab activated. Press\nboth SHIFTs together to cancel.");
+				DEBUGPRINT("UI: mouse grab activated" NL);
 			}
 			if (handled == SDL_BUTTON_RIGHT) {
 				ui_enter();
@@ -555,35 +549,36 @@ int emu_callback_key ( int pos, SDL_Scancode key, int pressed, int handled )
 }
 
 
-Uint8 get_mouse_x_via_sid ( void )
+// Valid output: 1/2 (joy port), other values means no port selection or invalid
+static XEMU_INLINE int get_paddle_selection_from_cia ( void )
 {
-	if (is_mouse_grab()) {
-		static Uint8 result = 0;
-		static int mouse_x = 0;
-		mouse_x = (mouse_x + (hid_read_mouse_rel_x(-23, 23) / 3)) & 0x3F;
-		DEBUG("MOUSE: X is %d, result byte is %d" NL, mouse_x, result);
-		result = mouse_x << 1;
-		return result;
-	}
-	const Uint8 result = configdb.nomouseemu ? 0xFF : 0x00;
-	DEBUG("MOUSE: X query without mouse-grab is $%02X" NL, result);
-	return result;
+	return ((cia1.PRA | (~cia1.DDRA)) >> 6) & 3;
 }
 
 
-Uint8 get_mouse_y_via_sid ( void )
+Uint8 get_paddle_potx ( const int port )
 {
+	if (joystick_emu != (port ? port : get_paddle_selection_from_cia()))
+		return 0xFF;
 	if (is_mouse_grab()) {
-		static Uint8 result = 0;
-		static int mouse_y = 0;
-		mouse_y = (mouse_y - (hid_read_mouse_rel_y(-23, 23) / 3)) & 0x3F;
-		DEBUG("MOUSE: Y is %d, result byte is %d" NL, mouse_y, result);
-		result = mouse_y << 1;
-		return result;
+		static Uint8 mouse_x = 0;
+		mouse_x = (mouse_x + (hid_read_mouse_rel_x(-23, 23) / 3)) & 0x3F;
+		return mouse_x << 1;
 	}
-	const Uint8 result = configdb.nomouseemu ? 0xFF : 0x00;
-	DEBUG("MOUSE: Y query without mouse-grab is $%02X" NL, result);
-	return result;
+	return hid_read_joystick_button_any(2 - 1, 0x00, 0xFF);
+}
+
+
+Uint8 get_paddle_poty ( const int port )
+{
+	if (joystick_emu != (port ? port : get_paddle_selection_from_cia()))
+		return 0xFF;
+	if (is_mouse_grab()) {
+		static Uint8 mouse_y = 0;
+		mouse_y = (mouse_y - (hid_read_mouse_rel_y(-23, 23) / 3)) & 0x3F;
+		return mouse_y << 1;
+	}
+	return hid_read_joystick_button_any(3 - 1, 0x00, 0xFF);
 }
 
 

@@ -1,6 +1,6 @@
 /* A work-in-progess MEGA65 (Commodore-65 clone origins) emulator
    Part of the Xemu project, please visit: https://github.com/lgblgblgb/xemu
-   Copyright (C)2016-2023 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
+   Copyright (C)2016-2026 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -44,7 +44,7 @@ extern Uint8 kbd_query_leftup_status	( void );
 
 extern void  kbd_trigger_restore_trap	( void );
 
-extern Uint8 get_mouse_x_via_sid	( void );
-extern Uint8 get_mouse_y_via_sid	( void );
+extern Uint8 get_paddle_potx		( const int port );
+extern Uint8 get_paddle_poty		( const int port );
 
 #endif

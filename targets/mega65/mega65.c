@@ -1,6 +1,6 @@
 /* A work-in-progess MEGA65 (Commodore 65 clone origins) emulator
    Part of the Xemu project, please visit: https://github.com/lgblgblgb/xemu
-   Copyright (C)2016-2025 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
+   Copyright (C)2016-2026 LGB (Gábor Lénárt) <lgblgblgb@gmail.com>
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -45,6 +45,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 #include "matrix_mode.h"
 #include "xemu/emutools_osk.h"
 #include "serialtcp.h"
+#include "em_gw.h"
 
 // "Typical" size in default settings (video standard is PAL, default border settings).
 // See also vic4.h
@@ -82,6 +83,13 @@ void cpu65_illegal_opcode_callback ( void )
 {
 	// FIXME: implement this, it won't be ever seen now, as not even switch to 6502 NMOS persona is done yet ...
 	FATAL("Internal error: 6502 NMOS persona is not supported yet.");
+}
+
+
+void mega65_config_end_parsing_hook ( const int parse_result )
+{
+	if (configdb.testing || emu_is_headless)
+		xemucfg_disable_writing_templates();
 }
 
 
@@ -436,7 +444,7 @@ static void mega65_init ( void )
 #ifdef HAS_UARTMON_SUPPORT
 	uartmon_init(configdb.uartmon);
 #endif
-	memory_set_rom_protection(0);
+	memory_set_rom_protection(false);
 	hypervisor_start_machine();
 	speed_current = 0;
 	machine_set_speed(1);
@@ -537,6 +545,43 @@ static void reset_mega65_hard ( void )
 }
 
 
+// Does about the same as hard reset, but instead of re-fire HYPPO from system startup
+// (SLOW, especially with EMSCRIPTEN), it tries to solve things as its own.
+static void reset_mega65_soft ( void )
+{
+	if (!hyppo_loaded_rom_content) {
+		WARNING_WINDOW("No full hyppo start-up sequence happened yet, using HARD reset instead.");
+		reset_mega65_hard();
+		return;
+	}
+	cia_reset(&cia1);
+	cia_reset(&cia2);
+	reset_hw_errata_level();
+	memset(D7XX + 0x20, 0, 0x40);	// stop audio DMA possibly going on
+	hwa_kbd_disable_selector(0);	// FIXME: do we need this?
+	eth65_reset();
+	D6XX_registers[0x7D] &= ~16;	// FIXME: other default speed controls on reset?
+	c128_d030_reg = 0;
+	vic_reset();
+	vic4_default_rom_register_values();
+	memory_set_rom_protection(true);
+	D6XX_registers[0x7D] |= 4;
+	//vic_registers[0x30] = 0;
+	memory_reconfigure(
+		0, VIC4_IOMODE, 0xFF, 0xFF,	// D030 value, I/O mode, CPU I/O port 0, CPU I/O port 1
+		0, 0, 0, 0, 0,			// MAP MB LO, OFS LO, MB HI, OFS HI, MASK
+		false				// hypervisor
+	);
+	machine_set_speed(0);
+	dma_reset();
+	nmi_level = 0;
+	memcpy(main_ram + 0x20000, hyppo_loaded_rom_content, 0x20000);
+	memcpy(char_ram, main_ram + 0x2D000, 0x1000);
+	memset(main_ram, 0, 0x1F800);
+	cpu65_reset();
+}
+
+
 static void reset_mega65_cpu_only ( void )
 {
 	D6XX_registers[0x7D] &= ~16;	// FIXME: other default speed controls on reset?
@@ -580,6 +625,10 @@ int reset_mega65 ( const unsigned int options )
 		case RESET_MEGA65_HYPPO:
 			last_reset_type = "HYPPO";
 			reset_mega65_via_hyppo();
+			break;
+		case RESET_MEGA65_SOFT:
+			last_reset_type = "SOFT";
+			reset_mega65_soft();
 			break;
 		default:
 			ERROR_WINDOW("Unknow RESET type asked: %u", options & 0xFF);
@@ -732,12 +781,22 @@ static void emulation_loop ( void )
 		);	// FIXME: this is maybe not correct, that DMA's speed depends on the fast/slow clock as well?
 		if (cycles >= cpu_cycles_per_scanline) {
 			cycles -= cpu_cycles_per_scanline;
-			cia_tick(&cia1, 32);	// FIXME: why 32?????? why fixed????? what should be the CIA "tick" frequency for real? Is it dependent on NTSC/PAL?
-			cia_tick(&cia2, 32);
+			static double cia_ticks_fp = 0.0;
+			cia_ticks_fp += cia_ticks_per_scanline;
+			const int cia_ticks_now_int = (int)cia_ticks_fp;
+			if (XEMU_LIKELY(cia_ticks_now_int >= 1)) {
+				// DEBUGPRINT("CIA tick: %d" NL, cia_ticks_now_int);
+				cia_tick(&cia1, cia_ticks_now_int);
+				cia_tick(&cia2, cia_ticks_now_int);
+				cia_ticks_fp -= (double)cia_ticks_now_int;
+			}
 			if (XEMU_UNLIKELY(vic4_render_scanline()))
 				break;	// break the (main, "for") loop, if frame is over!
 		}
 	}
+#ifdef	XEMU_ARCH_HTML
+	emgw_msg_gate_dispatch();
+#endif
 	update_emulator();
 }
 
